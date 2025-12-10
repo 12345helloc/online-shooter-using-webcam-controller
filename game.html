@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Holistic FPS AI + Target Aimbot</title>
+<style>
+body { margin:0; overflow:hidden; background:#000; color:#fff; }
+#video { position:fixed; top:10px; left:10px; width:180px; opacity:0.5; z-index:2; }
+#crosshair { position: fixed; top:50%; left:50%; width:16px; height:16px; transform:translate(-50%, -50%); z-index:2; }
+#crosshair::before, #crosshair::after { content:""; position:absolute; background: rgba(255,255,255,0.9);}
+#crosshair::before { left:7px; top:0; width:2px; height:16px;}
+#crosshair::after  { top:7px; left:0; width:16px; height:2px;}
+#aiButton { position:fixed; top:10px; right:10px; padding:10px 20px; background:#333;color:#fff;cursor:pointer; z-index:2; }
+#playerHealth, #aiHealthBar { position:fixed; left:10px; width:200px; height:20px; background:#333; border:1px solid #fff; z-index:2;}
+#playerHealthInner, #aiHealthInner { height:100%; background:#0f0; width:100%;}
+#aiHealthBar { top:40px; display:none; }
+#playerHealth { top:10px; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic/holistic.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.min.js"></script>
+</head>
+<body>
+<video id="video" playsinline></video>
+<div id="crosshair"></div>
+<div id="aiButton">AI Mode</div>
+<div id="playerHealth"><div id="playerHealthInner"></div></div>
+<div id="aiHealthBar"><div id="aiHealthInner"></div></div>
+<script>
+// ------------------- Scene Setup -------------------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x101018);
+const player = new THREE.Group();
+scene.add(player);
+
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 80);
+camera.position.set(0,1.6,0);
+player.add(camera);
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+window.addEventListener("resize", ()=>{
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+scene.add(new THREE.AmbientLight(0xffffff,0.6));
+const dirLight = new THREE.DirectionalLight(0xffffff,0.9);
+dirLight.position.set(5,10,5);
+scene.add(dirLight);
+
+// Ground
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(40,40),
+  new THREE.MeshStandardMaterial({color:0x222233})
+);
+ground.rotation.x = -Math.PI/2;
+scene.add(ground);
+
+// ------------------- Holistic -------------------
+const videoElement = document.getElementById("video");
+const holistic = new Holistic({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${f}`});
+holistic.setOptions({modelComplexity:1, smoothLandmarks:true, minDetectionConfidence:0.6, minTrackingConfidence:0.6});
+holistic.onResults(onHolisticResults);
+
+navigator.mediaDevices.getUserMedia({video:{width:640,height:480}})
+.then(stream=>{
+  videoElement.srcObject = stream;
+  videoElement.play();
+  const cameraMP = new Camera(videoElement,{
+    onFrame: async()=>{await holistic.send({image:videoElement});},
+    width:640, height:480
+  });
+  cameraMP.start();
+});
+
+// ------------------- Helpers -------------------
+function mpToThree(lm){
+  const x = (lm.x - 0.5)*2.4;
+  const y = (0.5 - lm.y)*2.8 +1.6;
+  const z = (lm.z||0)*-1.6 -1.6;
+  return new THREE.Vector3(x,y,z);
+}
+
+// ------------------- Hands -------------------
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],
+  [0,17],[17,18],[18,19],[19,20]
+];
+
+const leftHandSpheres=[], leftHandLines=[];
+for(let i=0;i<21;i++){
+  const s = new THREE.Mesh(new THREE.SphereGeometry(0.05,10,10), new THREE.MeshStandardMaterial({color:0x00ff00}));
+  s.visible=false; player.add(s); leftHandSpheres.push(s);
+}
+HAND_CONNECTIONS.forEach(()=>{ 
+  const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]), new THREE.LineBasicMaterial({color:0x00ff00}));
+  l.visible=false; player.add(l); leftHandLines.push(l);
+});
+
+const rightHandSpheres=[], rightHandLines=[];
+for(let i=0;i<21;i++){
+  const s = new THREE.Mesh(new THREE.SphereGeometry(0.05,10,10), new THREE.MeshStandardMaterial({color:0x4444ff}));
+  s.visible=false; player.add(s); rightHandSpheres.push(s);
+}
+HAND_CONNECTIONS.forEach(()=>{ 
+  const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]), new THREE.LineBasicMaterial({color:0x7777ff}));
+  l.visible=false; player.add(l); rightHandLines.push(l);
+});
+
+// ------------------- Bullets & Targets -------------------
+const bullets=[];
+const targets=[];
+function spawnTargets(){
+  for(let i=0;i<7;i++) spawnTarget();
+}
+
+// spawn a single target (used for respawning)
+function spawnTarget(){
+  const t = new THREE.Mesh(new THREE.BoxGeometry(0.8,0.8,0.8), new THREE.MeshStandardMaterial({color:0xff3333}));
+  t.position.set((Math.random()-0.5)*10,1+Math.random()*2,-5-Math.random()*10);
+  scene.add(t);
+  targets.push(t);
+  return t;
+}
+
+// Explode targets
+function explodeTarget(t){
+  const pieces=[];
+  for(let i=0;i<6;i++){
+    const p = new THREE.Mesh(new THREE.BoxGeometry(0.3,0.3,0.3), new THREE.MeshStandardMaterial({color:0xff5555}));
+    p.position.copy(t.position);
+    p.velocity=new THREE.Vector3((Math.random()-0.5)*0.3, Math.random()*0.3,(Math.random()-0.5)*0.3);
+    scene.add(p);
+    pieces.push(p);
+  }
+  return pieces;
+}
+
+// ------------------- Shooting -------------------
+let shootCooldown=0;
+let pieces=[];
+let aiActive=false;
+let aiGroup=null, aiHealth=100;
+let playerHealth=100;
+
+function getNearestTarget(){
+  if(aiActive && aiGroup) return aiGroup.position.clone().add(new THREE.Vector3(0,1.0,0));
+  if(targets.length===0) return null;
+  let nearest = targets[0];
+  let dist = rightHandSpheres[8].getWorldPosition(new THREE.Vector3()).distanceTo(nearest.position);
+  for(let t of targets){
+    const d = rightHandSpheres[8].getWorldPosition(new THREE.Vector3()).distanceTo(t.position);
+    if(d<dist){ nearest=t; dist=d; }
+  }
+  return nearest.position.clone();
+}
+
+function tryShoot(){
+  if(shootCooldown>0) return;
+  shootBullet();
+  shootCooldown=10;
+}
+
+function shootBullet(){
+  const b = new THREE.Mesh(new THREE.SphereGeometry(0.05,8,8), new THREE.MeshStandardMaterial({color:0xffee55}));
+  b.position.copy(rightHandSpheres[8].getWorldPosition(new THREE.Vector3()));
+  const targetPos = getNearestTarget();
+  if(targetPos){
+    const dir = new THREE.Vector3().subVectors(targetPos, b.position).normalize();
+    b.velocity = dir.multiplyScalar(0.8);
+  } else {
+    b.velocity = new THREE.Vector3(0,0,-1).applyEuler(camera.rotation).multiplyScalar(0.8);
+  }
+  b.life = 200;
+  b.owner='player';
+  scene.add(b);
+  bullets.push(b);
+}
+
+// ------------------- Holistic -------------------
+function onHolisticResults(results){
+  if(results.leftHandLandmarks){
+    const points = results.leftHandLandmarks.map(mpToThree);
+    points.forEach((p,i)=>{ leftHandSpheres[i].position.copy(p); leftHandSpheres[i].visible=true; });
+    HAND_CONNECTIONS.forEach((pair,i)=>{ leftHandLines[i].geometry.setFromPoints([points[pair[0]],points[pair[1]]]); leftHandLines[i].visible=true; });
+  } else { leftHandSpheres.forEach(s=>s.visible=false); leftHandLines.forEach(l=>l.visible=false); }
+
+  if(results.rightHandLandmarks){
+    const points = results.rightHandLandmarks.map(mpToThree);
+    points.forEach((p,i)=>{ rightHandSpheres[i].position.copy(p); rightHandSpheres[i].visible=true; });
+    HAND_CONNECTIONS.forEach((pair,i)=>{ rightHandLines[i].geometry.setFromPoints([points[pair[0]],points[pair[1]]]); rightHandLines[i].visible=true; });
+
+    const thumb = results.rightHandLandmarks[4];
+    const index = results.rightHandLandmarks[8];
+    const d = Math.sqrt(Math.pow(thumb.x-index.x,2)+Math.pow(thumb.y-index.y,2)+Math.pow((thumb.z||0)-(index.z||0),2));
+    if(d<0.08) tryShoot();
+  } else { rightHandSpheres.forEach(s=>s.visible=false); rightHandLines.forEach(l=>l.visible=false); }
+}
+
+// ------------------- Movement -------------------
+const keys={};
+document.addEventListener('keydown',e=>keys[e.key.toLowerCase()]=true);
+document.addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);
+let yaw=0,pitch=0;
+document.addEventListener('mousemove',e=>{
+  if(document.pointerLockElement){
+    yaw -= e.movementX*0.002;
+    pitch -= e.movementY*0.002;
+    pitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,pitch));
+  }
+});
+document.body.addEventListener('click',()=>document.body.requestPointerLock());
+function updatePlayerMovement(){
+  const speed=0.05;
+  const forward=new THREE.Vector3(-Math.sin(yaw),0,-Math.cos(yaw));
+  const right=new THREE.Vector3().crossVectors(forward,new THREE.Vector3(0,1,0));
+  if(keys['w']) player.position.add(forward.clone().multiplyScalar(speed));
+  if(keys['s']) player.position.add(forward.clone().multiplyScalar(-speed));
+  if(keys['a']) player.position.add(right.clone().multiplyScalar(-speed));
+  if(keys['d']) player.position.add(right.clone().multiplyScalar(speed));
+  player.rotation.y = yaw;
+  camera.rotation.x = pitch;
+}
+
+// ------------------- AI -------------------
+function spawnAI(){
+  aiGroup = new THREE.Group();
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.25,16,16), new THREE.MeshStandardMaterial({color:0xffccaa}));
+  head.position.y = 1.6;
+  aiGroup.add(head);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.5,1,0.3), new THREE.MeshStandardMaterial({color:0x3333ff}));
+  body.position.y = 0.8;
+  aiGroup.add(body);
+  scene.add(aiGroup);
+  aiGroup.position.set(0,0,-10);
+  aiHealth=100;
+  document.getElementById('aiHealthBar').style.display='block';
+}
+
+// AI shooting
+let aiShootCooldown=0;
+function aiShoot(){
+  if(!aiGroup) return;
+  if(aiShootCooldown>0){ aiShootCooldown--; return;}
+  const b = new THREE.Mesh(new THREE.SphereGeometry(0.05,8,8), new THREE.MeshStandardMaterial({color:0xff5555}));
+  b.position.copy(aiGroup.position).add(new THREE.Vector3(0,1.2,0));
+  const dir = new THREE.Vector3().subVectors(player.position.clone().add(new THREE.Vector3(0,1.6,0)), b.position).normalize();
+  b.velocity = dir.multiplyScalar(0.7);
+  b.life=200;
+  b.owner='ai';
+  scene.add(b);
+  bullets.push(b);
+  aiShootCooldown=50;
+}
+
+// ------------------- Bullets update -------------------
+function updateBullets(){
+  for(let i=bullets.length-1;i>=0;i--){
+    const b=bullets[i];
+    b.position.add(b.velocity);
+    b.velocity.y-=0.002;
+    b.life--;
+    if(b.life<=0){ scene.remove(b); bullets.splice(i,1); continue; }
+
+    // Target collision
+    if(b.owner==='player' && !aiActive){
+      for(let j=targets.length-1;j>=0;j--){
+        const t = targets[j];
+        const boxB=new THREE.Box3().setFromObject(b);
+        const boxT=new THREE.Box3().setFromObject(t);
+        if(boxB.intersectsBox(boxT)){
+          scene.remove(t); targets.splice(j,1);
+          scene.remove(b); bullets.splice(i,1);
+          pieces.push(...explodeTarget(t));
+          // Respawn a new target after a short delay
+          setTimeout(()=>{ spawnTarget(); }, 2000);
+          break;
+        }
+      }
+    }
+
+    // AI collision
+    if(b.owner==='player' && aiActive && aiGroup){
+      const boxA = new THREE.Box3().setFromObject(aiGroup);
+      if(boxA.containsPoint(b.position)){
+        aiHealth-=20;
+        scene.remove(b); bullets.splice(i,1);
+        if(aiHealth<=0){
+          scene.remove(aiGroup); aiGroup=null; aiActive=false;
+          document.getElementById('aiHealthBar').style.display='none';
+          spawnTargets();
+        }
+      }
+    }
+
+    // Player collision
+    if(b.owner==='ai'){
+      const playerPos = player.position.clone().add(new THREE.Vector3(0,1.6,0));
+      if(b.position.distanceTo(playerPos)<0.3){
+        playerHealth-=10;
+        document.getElementById('playerHealthInner').style.width = playerHealth+'%';
+        scene.remove(b); bullets.splice(i,1);
+        if(playerHealth<=0){
+          alert('You died! Resetting...');
+          player.position.set(0,0,0); playerHealth=100;
+          document.getElementById('playerHealthInner').style.width='100%';
+        }
+      }
+    }
+  }
+
+  for(let i=pieces.length-1;i>=0;i--){
+    const p=pieces[i];
+    p.position.add(p.velocity);
+    p.velocity.y-=0.01;
+    if(p.position.y<0){ scene.remove(p); pieces.splice(i,1); }
+  }
+
+  document.getElementById('aiHealthInner').style.width = aiHealth+'%';
+}
+
+// ------------------- Animate -------------------
+function animate(){
+  requestAnimationFrame(animate);
+  updatePlayerMovement();
+  updateBullets();
+  aiShoot();
+  if(shootCooldown>0) shootCooldown--;
+  renderer.render(scene,camera);
+}
+animate();
+
+// ------------------- AI Button -------------------
+document.getElementById('aiButton').onclick = ()=>{
+  aiActive=true;
+  spawnAI();
+  document.getElementById('aiButton').style.display='none';
+  targets.forEach(t=>scene.remove(t));
+  targets.length=0;
+};
+
+// Initial targets
+spawnTargets();
+</script>
+</body>
+</html>
